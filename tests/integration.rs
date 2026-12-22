@@ -43,6 +43,12 @@ fn err(code: &str) -> String {
     }
 }
 
+
+/// Escape a filesystem path so it can be embedded in an R double-quoted string.
+fn r_path(p: &Path) -> String {
+    p.display().to_string().replace('\\', "\\\\").replace('"', "\\\"")
+}
+
 fn temp_dir(tag: &str) -> PathBuf {
     let d = std::env::temp_dir().join(format!("r_lang_test_{}_{}", tag, std::process::id()));
     let _ = std::fs::remove_dir_all(&d);
@@ -253,32 +259,35 @@ fn capability_scoping_at_runtime() {
     std::fs::write(dir.join("data/in.txt"), "inside").unwrap();
     std::fs::write(dir.join("outside.txt"), "outside").unwrap();
 
-    let data_prefix = format!("{}/data/", dir.display());
+    let data_dir = dir.join("data");
+    let data_prefix = r_path(&data_dir.join("in.txt"));
+    let data_prefix = data_prefix[..data_prefix.len() - "in.txt".len()].to_string();
+    let in_file = r_path(&data_dir.join("in.txt"));
+    let outside = r_path(&dir.join("outside.txt"));
+    let traversal = format!("{data_prefix}..{}outside.txt", std::path::MAIN_SEPARATOR);
+    let out_file = r_path(&data_dir.join("out.txt"));
+
     let code = format!(
-        "cap fs.read \"{data_prefix}\"\nmatch fs.read(\"{data_prefix}in.txt\") {{ Ok(s) => s, Err(e) => e }}"
+        "cap fs.read \"{data_prefix}\"\nmatch fs.read(\"{in_file}\") {{ Ok(s) => s, Err(e) => e }}"
     );
     assert_eq!(eval_in(&code, &dir).unwrap().to_print(), "inside");
 
     // reading outside the declared prefix is a hard runtime error
-    let outside = format!("{}/outside.txt", dir.display());
     let code = format!("cap fs.read \"{data_prefix}\"\nfs.read(\"{outside}\")");
     let e = eval_in(&code, &dir).unwrap_err();
     assert!(e.contains("outside the scope"), "{e}");
 
     // path traversal is rejected
-    let code = format!(
-        "cap fs.read \"{data_prefix}\"\nfs.read(\"{data_prefix}../outside.txt\")"
-    );
+    let code = format!("cap fs.read \"{data_prefix}\"\nfs.read(\"{traversal}\")");
     let e = eval_in(&code, &dir).unwrap_err();
     assert!(e.contains("traversal"), "{e}");
 
     // write capability
-    let out_path = format!("{}/out.txt", data_prefix);
     let code = format!(
-        "cap fs.read \"{data_prefix}\"\ncap fs.write \"{data_prefix}\"\nmatch fs.write(\"{out_path}\", \"ok\") {{ Ok(_) => \"written\", Err(e) => e }}"
+        "cap fs.read \"{data_prefix}\"\ncap fs.write \"{data_prefix}\"\nmatch fs.write(\"{out_file}\", \"ok\") {{ Ok(_) => \"written\", Err(e) => e }}"
     );
     assert_eq!(eval_in(&code, &dir).unwrap().to_print(), "written");
-    assert_eq!(std::fs::read_to_string(format!("{}/out.txt", data_prefix)).unwrap(), "ok");
+    assert_eq!(std::fs::read_to_string(dir.join("data/out.txt")).unwrap(), "ok");
 
     // env is restricted to named variables
     let code = r#"
@@ -323,7 +332,9 @@ fn modules_and_least_privilege() {
     let dir = temp_dir("mods");
     std::fs::create_dir_all(dir.join("data")).unwrap();
     std::fs::write(dir.join("data/file.txt"), "hello module").unwrap();
-    let data_prefix = format!("{}/data/", dir.display());
+    let data_prefix = r_path(&dir.join("data").join("file.txt"));
+    let data_prefix = data_prefix[..data_prefix.len() - "file.txt".len()].to_string();
+    let data_file = r_path(&dir.join("data").join("file.txt"));
     let lib_src = format!(
         r#"
 cap fs.read "{data_prefix}"
@@ -335,7 +346,7 @@ pub fn greet(who: str) -> str {{
 }}
 
 pub fn load() -> str! {{
-    let s = fs.read("{data_prefix}file.txt")?
+    let s = fs.read("{data_file}")?
     Ok(s.trim())
 }}
 
