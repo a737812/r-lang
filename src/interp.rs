@@ -32,9 +32,23 @@ impl RErr {
         };
         if !self.trace.is_empty() {
             s.push_str("\ntraceback (most recent call last):");
-            for t in self.trace.iter().rev() {
-                s.push_str("\n  ");
-                s.push_str(t);
+            let frames: Vec<&String> = self.trace.iter().rev().collect();
+            let n = frames.len();
+            if n <= 16 {
+                for t in frames {
+                    s.push_str("\n  ");
+                    s.push_str(t);
+                }
+            } else {
+                for t in frames.iter().take(8) {
+                    s.push_str("\n  ");
+                    s.push_str(t);
+                }
+                s.push_str(&format!("\n  ... {} more frames ...", n - 16));
+                for t in frames.iter().skip(n - 8) {
+                    s.push_str("\n  ");
+                    s.push_str(t);
+                }
             }
         }
         s
@@ -106,6 +120,7 @@ pub struct Interp {
     pub dir: PathBuf,
     pub args: Vec<String>,
     pub depth: usize,
+    pub max_depth: usize,
     pub rand_state: u64,
     pub module_cache: HashMap<(PathBuf, String), Rc<BTreeMap<String, Value>>>,
 }
@@ -126,6 +141,7 @@ impl Interp {
             dir,
             args,
             depth: 0,
+            max_depth: 150,
             rand_state: seed | 1,
             module_cache: HashMap::new(),
         }
@@ -175,19 +191,10 @@ impl Interp {
     }
 
     fn eval_stmt(&mut self, stmt: &Stmt, env: &Env) -> EvalResult {
-        let pos = stmt.pos;
         match &stmt.kind {
             StmtKind::Cap { .. } => Ok(Value::Nil),
             StmtKind::Use { path, alias, grant } => {
-                let mut g = CapSet::none();
-                for c in grant {
-                    g.allow(c, None)
-                        .map_err(|m| Signal::Err(RErr::new(m, Some(pos))))?;
-                }
-                let module = self.load_module(path, &g, pos)?;
-                let name = alias.clone().unwrap_or_else(|| default_alias(path));
-                env_define(env, &name, module, false);
-                Ok(Value::Nil)
+                self.eval_stmt_use(path, alias.as_deref(), grant, env, stmt.pos)
             }
             StmtKind::Fn {
                 name, params, body, ..
@@ -203,33 +210,8 @@ impl Interp {
                 Ok(Value::Nil)
             }
             StmtKind::Let {
-                pat,
-                ty: _,
-                init,
-                mutable,
-                ..
-            } => {
-                let v = self.eval(init, env)?;
-                let mut binds = Vec::new();
-                if !self.match_pattern(pat, &v, &mut binds) {
-                    return rt(
-                        format!(
-                            "pattern does not match value `{}` in let binding",
-                            v.display(0)
-                        ),
-                        pos,
-                    );
-                }
-                for (name, val, m) in binds {
-                    env_define(
-                        env,
-                        &name,
-                        val,
-                        if *mutable { true } else { m },
-                    );
-                }
-                Ok(Value::Nil)
-            }
+                pat, init, mutable, ..
+            } => self.eval_stmt_let(pat, init, *mutable, env, stmt.pos),
             StmtKind::Struct { .. } | StmtKind::TypeAlias { .. } => Ok(Value::Nil),
             StmtKind::Enum { name, variants, .. } => {
                 let def = EnumDef {
@@ -239,59 +221,9 @@ impl Interp {
                 env_define(env, name, Value::EnumType(Rc::new(def)), false);
                 Ok(Value::Nil)
             }
-            StmtKind::While { cond, body } => {
-                loop {
-                    let c = self.eval(cond, env)?;
-                    match c {
-                        Value::Bool(true) => {}
-                        Value::Bool(false) => break,
-                        other => {
-                            return rt(
-                                format!(
-                                    "condition of `while` must be bool, got {}",
-                                    other.type_name()
-                                ),
-                                pos,
-                            )
-                        }
-                    }
-                    match self.eval_block(body, env) {
-                        Ok(_) => {}
-                        Err(Signal::Break) => break,
-                        Err(Signal::Continue) => continue,
-                        Err(other) => return Err(other),
-                    }
-                }
-                Ok(Value::Nil)
-            }
+            StmtKind::While { cond, body } => self.eval_stmt_while(cond, body, env, stmt.pos),
             StmtKind::For { pat, iter, body } => {
-                let it = self.eval(iter, env)?;
-                let items = iter_values(&it).ok_or_else(|| {
-                    Signal::Err(RErr::new(
-                        format!("cannot iterate over value of type {}", it.type_name()),
-                        Some(pos),
-                    ))
-                })?;
-                for item in items {
-                    let iter_env = Scope::new(Some(env.clone()));
-                    let mut binds = Vec::new();
-                    if !self.match_pattern(pat, &item, &mut binds) {
-                        return rt(
-                            format!("pattern does not match element `{}`", item.display(0)),
-                            pos,
-                        );
-                    }
-                    for (name, val, m) in binds {
-                        env_define(&iter_env, &name, val, m);
-                    }
-                    match self.eval_stmts(body, &iter_env) {
-                        Ok(_) => {}
-                        Err(Signal::Break) => break,
-                        Err(Signal::Continue) => continue,
-                        Err(other) => return Err(other),
-                    }
-                }
-                Ok(Value::Nil)
+                self.eval_stmt_for(pat, iter, body, env, stmt.pos)
             }
             StmtKind::Return(e) => {
                 let v = match e {
@@ -304,6 +236,119 @@ impl Interp {
             StmtKind::Continue => Err(Signal::Continue),
             StmtKind::Expr(e) => self.eval(e, env),
         }
+    }
+
+    #[inline(never)]
+    fn eval_stmt_use(
+        &mut self,
+        path: &str,
+        alias: Option<&str>,
+        grant: &[String],
+        env: &Env,
+        pos: Pos,
+    ) -> EvalResult {
+        let mut g = CapSet::none();
+        for c in grant {
+            g.allow(c, None)
+                .map_err(|m| Signal::Err(RErr::new(m, Some(pos))))?;
+        }
+        let module = self.load_module(path, &g, pos)?;
+        let name = alias
+            .map(|a| a.to_string())
+            .unwrap_or_else(|| default_alias(path));
+        env_define(env, &name, module, false);
+        Ok(Value::Nil)
+    }
+
+    #[inline(never)]
+    fn eval_stmt_let(
+        &mut self,
+        pat: &Pattern,
+        init: &Expr,
+        mutable: bool,
+        env: &Env,
+        pos: Pos,
+    ) -> EvalResult {
+        let v = self.eval(init, env)?;
+        let mut binds = Vec::new();
+        if !self.match_pattern(pat, &v, &mut binds) {
+            return rt(
+                format!(
+                    "pattern does not match value `{}` in let binding",
+                    v.display(0)
+                ),
+                pos,
+            );
+        }
+        for (name, val, m) in binds {
+            env_define(env, &name, val, mutable || m);
+        }
+        Ok(Value::Nil)
+    }
+
+    #[inline(never)]
+    fn eval_stmt_while(&mut self, cond: &Expr, body: &[Stmt], env: &Env, pos: Pos) -> EvalResult {
+        loop {
+            let c = self.eval(cond, env)?;
+            match c {
+                Value::Bool(true) => {}
+                Value::Bool(false) => break,
+                other => {
+                    return rt(
+                        format!(
+                            "condition of `while` must be bool, got {}",
+                            other.type_name()
+                        ),
+                        pos,
+                    )
+                }
+            }
+            match self.eval_block(body, env) {
+                Ok(_) => {}
+                Err(Signal::Break) => break,
+                Err(Signal::Continue) => continue,
+                Err(other) => return Err(other),
+            }
+        }
+        Ok(Value::Nil)
+    }
+
+    #[inline(never)]
+    fn eval_stmt_for(
+        &mut self,
+        pat: &Pattern,
+        iter: &Expr,
+        body: &[Stmt],
+        env: &Env,
+        pos: Pos,
+    ) -> EvalResult {
+        let it = self.eval(iter, env)?;
+        let items = iter_values(&it).ok_or_else(|| {
+            Signal::Err(RErr::new(
+                format!("cannot iterate over value of type {}", it.type_name()),
+                Some(pos),
+            ))
+        })?;
+        for item in items {
+            let iter_env = Scope::new(Some(env.clone()));
+            let mut binds = Vec::new();
+            if !self.match_pattern(pat, &item, &mut binds) {
+                return rt(
+                    format!("pattern does not match element `{}`", item.display(0)),
+                    pos,
+                );
+            }
+            for (name, val, m) in binds {
+                env_define(&iter_env, &name, val, m);
+            }
+            match self.eval_stmts(body, &iter_env) {
+                Ok(_) => {}
+                Err(Signal::Break) => break,
+                Err(Signal::Continue) => continue,
+                Err(other) => return Err(other),
+            }
+        }
+        Ok(Value::Nil)
     }
 
     // ------------------------------------------------------------------
@@ -419,6 +464,9 @@ impl Interp {
     // Expressions
     // ------------------------------------------------------------------
 
+    /// Thin dispatcher: each group of expression kinds lives in its own
+    /// `#[inline(never)]` helper so a single recursion level keeps only a small
+    /// stack frame (important for deep recursion in debug builds).
     pub fn eval(&mut self, expr: &Expr, env: &Env) -> EvalResult {
         let pos = expr.pos;
         match &expr.kind {
@@ -426,26 +474,61 @@ impl Interp {
             ExprKind::Bool(b) => Ok(Value::Bool(*b)),
             ExprKind::Int(n) => Ok(Value::Int(*n)),
             ExprKind::Float(f) => Ok(Value::Float(*f)),
-            ExprKind::Str(parts) => {
-                let mut s = String::new();
-                for p in parts {
-                    match p {
-                        StrSeg::Text(t) => s.push_str(t),
-                        StrSeg::Expr(e) => {
-                            let v = self.eval(e, env)?;
-                            s.push_str(&v.to_print());
-                        }
-                    }
-                }
-                Ok(Value::str(s))
-            }
             ExprKind::Ident(name) => match env_get(env, name) {
                 Some(v) => Ok(v),
-                None => rt(
-                    format!("undefined variable `{name}`"),
-                    pos,
-                ),
+                None => rt(format!("undefined variable `{name}`"), pos),
             },
+            ExprKind::Str(parts) => self.eval_str(parts, env),
+            ExprKind::List(_) | ExprKind::Tuple(_) | ExprKind::Map(_) => {
+                self.eval_collection(&expr.kind, env, pos)
+            }
+            ExprKind::Unary(op, inner) => self.eval_unary(*op, inner, env, pos),
+            ExprKind::Binary(op, l, r) => self.eval_binary(*op, l, r, env, pos),
+            ExprKind::Pipe(lhs, rhs) => {
+                let v = self.eval(lhs, env)?;
+                self.eval_pipe_target(rhs, v, env)
+            }
+            ExprKind::Assign(target, op, value) => self.eval_assign(target, *op, value, env, pos),
+            ExprKind::Call(callee, args) => self.eval_call(callee, args, env, pos),
+            ExprKind::Member(obj, name) => self.eval_member(obj, name, env, pos),
+            ExprKind::Index(obj, idx) => self.eval_index(obj, idx, env, pos),
+            ExprKind::As(e, ty) => {
+                let v = self.eval(e, env)?;
+                cast_value(&v, ty, pos)
+            }
+            ExprKind::Lambda(params, body) => self.eval_lambda(params, body, env, pos),
+            ExprKind::Block(stmts) => self.eval_block(stmts, env),
+            ExprKind::If { cond, then, else_ } => self.eval_if(cond, then, else_, env, pos),
+            ExprKind::Match { subject, arms } => self.eval_match(subject, arms, env, pos),
+            ExprKind::Try(e) => self.eval_try(e, env, pos),
+            ExprKind::Coalesce(l, r) => self.eval_coalesce(l, r, env),
+            ExprKind::Range {
+                start,
+                end,
+                inclusive,
+            } => self.eval_range(start.as_deref(), end.as_deref(), *inclusive, env, pos),
+            ExprKind::StructLit { name, fields } => self.eval_struct_lit(name, fields, env),
+        }
+    }
+
+    #[inline(never)]
+    fn eval_str(&mut self, parts: &[StrSeg], env: &Env) -> EvalResult {
+        let mut s = String::new();
+        for p in parts {
+            match p {
+                StrSeg::Text(t) => s.push_str(t),
+                StrSeg::Expr(e) => {
+                    let v = self.eval(e, env)?;
+                    s.push_str(&v.to_print());
+                }
+            }
+        }
+        Ok(Value::str(s))
+    }
+
+    #[inline(never)]
+    fn eval_collection(&mut self, kind: &ExprKind, env: &Env, pos: Pos) -> EvalResult {
+        match kind {
             ExprKind::List(items) => {
                 let mut out = Vec::with_capacity(items.len());
                 for it in items {
@@ -482,132 +565,132 @@ impl Interp {
                 }
                 Ok(Value::Map(Rc::new(m)))
             }
-            ExprKind::Unary(op, e) => {
-                let v = self.eval(e, env)?;
-                match (op, &v) {
-                    (UnOp::Neg, Value::Int(n)) => Ok(Value::Int(-n)),
-                    (UnOp::Neg, Value::Float(f)) => Ok(Value::Float(-f)),
-                    (UnOp::Not, Value::Bool(b)) => Ok(Value::Bool(!b)),
-                    (UnOp::Neg, other) => rt(
-                        format!("cannot negate value of type {}", other.type_name()),
-                        pos,
-                    ),
-                    (UnOp::Not, other) => rt(
-                        format!("`!` expects bool, got {}", other.type_name()),
-                        pos,
-                    ),
+            _ => unreachable!(),
+        }
+    }
+
+    #[inline(never)]
+    fn eval_unary(&mut self, op: UnOp, inner: &Expr, env: &Env, pos: Pos) -> EvalResult {
+        let v = self.eval(inner, env)?;
+        match (op, &v) {
+            (UnOp::Neg, Value::Int(n)) => Ok(Value::Int(-n)),
+            (UnOp::Neg, Value::Float(f)) => Ok(Value::Float(-f)),
+            (UnOp::Not, Value::Bool(b)) => Ok(Value::Bool(!b)),
+            (UnOp::Neg, other) => rt(
+                format!("cannot negate value of type {}", other.type_name()),
+                pos,
+            ),
+            (UnOp::Not, other) => rt(
+                format!("`!` expects bool, got {}", other.type_name()),
+                pos,
+            ),
+        }
+    }
+
+    #[inline(never)]
+    fn eval_call(&mut self, callee: &Expr, args: &[Expr], env: &Env, pos: Pos) -> EvalResult {
+        if let ExprKind::Member(obj_expr, name) = &callee.kind {
+            let obj = self.eval(obj_expr, env)?;
+            let mut argv = Vec::with_capacity(args.len());
+            for a in args {
+                argv.push(self.eval(a, env)?);
+            }
+            return self.call_method(obj, name, argv, pos);
+        }
+        let f = self.eval(callee, env)?;
+        let mut argv = Vec::with_capacity(args.len());
+        for a in args {
+            argv.push(self.eval(a, env)?);
+        }
+        self.call_value(&f, argv, pos)
+    }
+
+    #[inline(never)]
+    fn eval_member(&mut self, obj_expr: &Expr, name: &str, env: &Env, pos: Pos) -> EvalResult {
+        let obj = self.eval(obj_expr, env)?;
+        match member_lookup(&obj, name) {
+            Some(v) => Ok(v),
+            None => {
+                // UFCS: `x.f` without call resolves to the global function `f`.
+                if let Some(f) = env_get(env, name) {
+                    return Ok(f);
                 }
+                rt(
+                    format!("no member `{name}` on value of type {}", obj.type_name()),
+                    pos,
+                )
             }
-            ExprKind::Binary(op, l, r) => self.eval_binary(*op, l, r, env, pos),
-            ExprKind::Pipe(lhs, rhs) => {
-                let v = self.eval(lhs, env)?;
-                self.eval_pipe_target(rhs, v, env)
-            }
-            ExprKind::Assign(target, op, value) => self.eval_assign(target, *op, value, env, pos),
-            ExprKind::Call(callee, args) => {
-                if let ExprKind::Member(obj_expr, name) = &callee.kind {
-                    let obj = self.eval(obj_expr, env)?;
-                    let mut argv = Vec::with_capacity(args.len());
-                    for a in args {
-                        argv.push(self.eval(a, env)?);
-                    }
-                    return self.call_method(obj, name, argv, pos);
-                }
-                let f = self.eval(callee, env)?;
-                let mut argv = Vec::with_capacity(args.len());
-                for a in args {
-                    argv.push(self.eval(a, env)?);
-                }
-                self.call_value(&f, argv, pos)
-            }
-            ExprKind::Member(obj_expr, name) => {
-                let obj = self.eval(obj_expr, env)?;
-                match member_lookup(&obj, name) {
-                    Some(v) => Ok(v),
-                    None => {
-                        // UFCS: `x.f` without call resolves to the global function `f`.
-                        if let Some(f) = env_get(env, name) {
-                            return Ok(f);
-                        }
-                        rt(
-                            format!(
-                                "no member `{name}` on value of type {}",
-                                obj.type_name()
-                            ),
-                            pos,
-                        )
-                    }
-                }
-            }
-            ExprKind::Index(obj_expr, idx_expr) => {
-                let obj = self.eval(obj_expr, env)?;
-                let idx = self.eval(idx_expr, env)?;
-                index_value(&obj, &idx, pos)
-            }
-            ExprKind::As(e, ty) => {
-                let v = self.eval(e, env)?;
-                cast_value(&v, ty, pos)
-            }
-            ExprKind::Lambda(params, body) => {
-                let closure = Closure {
-                    name: "<lambda>".into(),
-                    params: params.clone(),
-                    body: vec![Stmt {
-                        kind: StmtKind::Expr((**body).clone()),
-                        pos,
-                    }],
-                    env: env.clone(),
-                    caps: self.caps.clone(),
-                };
-                Ok(Value::Fn(Rc::new(closure)))
-            }
-            ExprKind::Block(stmts) => self.eval_block(stmts, env),
-            ExprKind::If { cond, then, else_ } => {
-                let c = self.eval(cond, env)?;
-                match c {
-                    Value::Bool(true) => self.eval_block(then, env),
-                    Value::Bool(false) => match else_ {
-                        Some(e) => self.eval(e, env),
-                        None => Ok(Value::Nil),
-                    },
-                    other => rt(
-                        format!("condition of `if` must be bool, got {}", other.type_name()),
-                        pos,
-                    ),
-                }
-            }
-            ExprKind::Match { subject, arms } => self.eval_match(subject, arms, env, pos),
-            ExprKind::Try(e) => {
-                let v = self.eval(e, env)?;
-                match v {
-                    Value::Res(Ok(inner)) => Ok((*inner).clone()),
-                    Value::Res(Err(err)) => Err(Signal::Return(Value::Res(Err(err)))),
-                    Value::Option(Some(inner)) => Ok((*inner).clone()),
-                    Value::Option(None) => Err(Signal::Return(Value::Option(None))),
-                    other => rt(
-                        format!(
-                            "`?` expects a Result or Option, got {}",
-                            other.type_name()
-                        ),
-                        pos,
-                    ),
-                }
-            }
-            ExprKind::Coalesce(l, r) => {
-                let lv = self.eval(l, env)?;
-                match lv {
-                    Value::Nil | Value::Option(None) | Value::Res(Err(_)) => self.eval(r, env),
-                    Value::Option(Some(v)) => Ok((*v).clone()),
-                    Value::Res(Ok(v)) => Ok((*v).clone()),
-                    other => Ok(other),
-                }
-            }
-            ExprKind::Range {
-                start,
-                end,
-                inclusive,
-            } => self.eval_range(start.as_deref(), end.as_deref(), *inclusive, env, pos),
-            ExprKind::StructLit { name, fields } => self.eval_struct_lit(name, fields, env),
+        }
+    }
+
+    #[inline(never)]
+    fn eval_index(&mut self, obj_expr: &Expr, idx_expr: &Expr, env: &Env, pos: Pos) -> EvalResult {
+        let obj = self.eval(obj_expr, env)?;
+        let idx = self.eval(idx_expr, env)?;
+        index_value(&obj, &idx, pos)
+    }
+
+    #[inline(never)]
+    fn eval_lambda(&mut self, params: &[Param], body: &Expr, env: &Env, pos: Pos) -> EvalResult {
+        let closure = Closure {
+            name: "<lambda>".into(),
+            params: params.to_vec(),
+            body: vec![Stmt {
+                kind: StmtKind::Expr(body.clone()),
+                pos,
+            }],
+            env: env.clone(),
+            caps: self.caps.clone(),
+        };
+        Ok(Value::Fn(Rc::new(closure)))
+    }
+
+    #[inline(never)]
+    fn eval_if(
+        &mut self,
+        cond: &Expr,
+        then: &[Stmt],
+        else_: &Option<Box<Expr>>,
+        env: &Env,
+        pos: Pos,
+    ) -> EvalResult {
+        let c = self.eval(cond, env)?;
+        match c {
+            Value::Bool(true) => self.eval_block(then, env),
+            Value::Bool(false) => match else_ {
+                Some(e) => self.eval(e, env),
+                None => Ok(Value::Nil),
+            },
+            other => rt(
+                format!("condition of `if` must be bool, got {}", other.type_name()),
+                pos,
+            ),
+        }
+    }
+
+    #[inline(never)]
+    fn eval_try(&mut self, e: &Expr, env: &Env, pos: Pos) -> EvalResult {
+        let v = self.eval(e, env)?;
+        match v {
+            Value::Res(Ok(inner)) => Ok((*inner).clone()),
+            Value::Res(Err(err)) => Err(Signal::Return(Value::Res(Err(err)))),
+            Value::Option(Some(inner)) => Ok((*inner).clone()),
+            Value::Option(None) => Err(Signal::Return(Value::Option(None))),
+            other => rt(
+                format!("`?` expects a Result or Option, got {}", other.type_name()),
+                pos,
+            ),
+        }
+    }
+
+    #[inline(never)]
+    fn eval_coalesce(&mut self, l: &Expr, r: &Expr, env: &Env) -> EvalResult {
+        let lv = self.eval(l, env)?;
+        match lv {
+            Value::Nil | Value::Option(None) | Value::Res(Err(_)) => self.eval(r, env),
+            Value::Option(Some(v)) => Ok((*v).clone()),
+            Value::Res(Ok(v)) => Ok((*v).clone()),
+            other => Ok(other),
         }
     }
 
@@ -741,11 +824,13 @@ impl Interp {
         })))
     }
 
+    #[inline(never)]
     fn eval_pipe_target(&mut self, rhs: &Expr, piped: Value, env: &Env) -> EvalResult {
         let pos = rhs.pos;
         match &rhs.kind {
             ExprKind::Call(callee, args) => {
-                let mut argv = vec![piped];
+                let mut argv = Vec::with_capacity(args.len() + 1);
+                argv.push(piped);
                 for a in args {
                     argv.push(self.eval(a, env)?);
                 }
@@ -767,8 +852,7 @@ impl Interp {
                 let obj = self.eval(obj_expr, env)?;
                 self.call_method(obj, name, vec![piped], pos)
             }
-            other => {
-                let _ = other;
+            _ => {
                 let f = self.eval(rhs, env)?;
                 self.call_value(&f, vec![piped], pos)
             }
@@ -933,8 +1017,14 @@ impl Interp {
     }
 
     pub fn call_closure(&mut self, c: &Closure, args: Vec<Value>, pos: Pos) -> EvalResult {
-        if self.depth >= 100 {
-            return rt("stack overflow: recursion is too deep (limit 100 calls)", pos);
+        if self.depth >= self.max_depth {
+            return rt(
+                format!(
+                    "stack overflow: recursion is too deep (limit {} calls)",
+                    self.max_depth
+                ),
+                pos,
+            );
         }
         self.depth += 1;
         let result = self.call_closure_inner(c, args, pos);

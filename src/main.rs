@@ -37,9 +37,27 @@ fn main() -> ExitCode {
             true
         }
     });
+    // Run the interpreter on a thread with a large stack so deeply recursive
+    // programs do not depend on the process's default stack size.
+    let handle = std::thread::Builder::new()
+        .name("r-interpreter".into())
+        .stack_size(64 * 1024 * 1024)
+        .spawn(move || run_cli(args, audit));
+    let code = match handle {
+        Ok(h) => h.join().unwrap_or(101),
+        Err(_) => run_cli(Vec::new(), audit),
+    };
+    if code == 0 {
+        ExitCode::SUCCESS
+    } else {
+        ExitCode::from(code as u8)
+    }
+}
+
+fn run_cli(args: Vec<String>, audit: bool) -> i32 {
     if args.is_empty() {
         println!("{HELP}");
-        return ExitCode::SUCCESS;
+        return 0;
     }
     let code = match args[0].as_str() {
         "help" | "-h" | "--help" => {
@@ -77,11 +95,7 @@ fn main() -> ExitCode {
         "repl" => repl(audit),
         path => run_cmd(path, args[1..].to_vec(), audit),
     };
-    if code == 0 {
-        ExitCode::SUCCESS
-    } else {
-        ExitCode::from(code as u8)
-    }
+    code
 }
 
 fn check_cmd(path: &str) -> i32 {
