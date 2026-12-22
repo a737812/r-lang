@@ -1,0 +1,48 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  test:
+    name: test (${{ matrix.os }})
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Build
+        run: cargo build --release --verbose
+      - name: Test
+        run: cargo test --verbose
+      - name: Run examples (Unix)
+        if: runner.os != 'Windows'
+        shell: bash
+        run: |
+          set -e
+          for f in examples/*.r; do
+            case "$f" in examples/mathx.r) continue;; esac
+            echo "== $f"
+            ./target/release/r run "$f"
+          done
+          ./target/release/r run --audit examples/privacy.r
+          ./target/release/r check examples/hello.r
+      - name: Run examples (Windows)
+        if: runner.os == 'Windows'
+        shell: bash
+        run: |
+          set -e
+          for f in examples/*.r; do
+            case "$f" in examples/mathx.r) continue;; esac
+            echo "== $f"
+            ./target/release/r.exe run "$f"
+          done

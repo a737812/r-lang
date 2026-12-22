@@ -1,0 +1,23 @@
+[package]
+name = "r-lang"
+version = "0.1.0"
+edition = "2021"
+description = "R — a modern language written in Rust: simpler syntax, stronger type system, capability-based security and built-in privacy."
+license = "Apache-2.0"
+repository = "https://github.com/a737812/r-lang"
+readme = "README.md"
+keywords = ["language", "interpreter", "rust", "capability", "privacy"]
+categories = ["compilers"]
+
+[[bin]]
+name = "r"
+path = "src/main.rs"
+
+[lib]
+name = "r_lang"
+path = "src/lib.rs"
+
+[profile.release]
+opt-level = 3
+lto = true
+strip = true

@@ -1,0 +1,3 @@
+* text=auto eol=lf
+*.r text eol=lf
+*.txt text eol=lf

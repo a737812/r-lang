@@ -1,0 +1,4 @@
+/target
+/examples/data/report.txt
+**/*.bak
+.DS_Store
